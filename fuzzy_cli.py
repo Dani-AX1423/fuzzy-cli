@@ -196,9 +196,13 @@ def _path_matches_parent(norm_path: str, norm_parent: str) -> bool:
 
 
 def _relational_path_adjustments(
-    paths: list[str], norm_child: str, norm_parent: str
+    paths: list[str],
+    norm_child: str,
+    norm_parent: str,
+    raw_sims: np.ndarray,
+    min_leaf_sim: float = 0.45,
 ) -> tuple[np.ndarray, list[bool]]:
-    """Boost paths containing parent context and penalize those that do not."""
+    """Boost paths containing parent context when raw leaf similarity >= min_leaf_sim."""
     adj = np.zeros(len(paths), dtype=np.float32)
     matched: list[bool] = []
     compact_child = norm_child.replace(" ", "")
@@ -208,12 +212,15 @@ def _relational_path_adjustments(
         has_parent = _path_matches_parent(norm_path, norm_parent)
         matched.append(has_parent)
         if has_parent:
-            delta = PARENT_MATCH_BOOST
-            leaf = normalize_text(os.path.basename(path.rstrip(os.sep)))
-            if leaf == norm_child or (
-                len(compact_child) >= 3 and leaf.replace(" ", "") == compact_child
-            ):
-                delta += EXACT_CHILD_LEAF_BONUS
+            if float(raw_sims[i]) >= min_leaf_sim:
+                delta = PARENT_MATCH_BOOST
+                leaf = normalize_text(os.path.basename(path.rstrip(os.sep)))
+                if leaf == norm_child or (
+                    len(compact_child) >= 3 and leaf.replace(" ", "") == compact_child
+                ):
+                    delta += EXACT_CHILD_LEAF_BONUS
+            else:
+                delta = 0.0
         else:
             delta = -PARENT_MISMATCH_PENALTY
         adj[i] = delta
@@ -542,7 +549,7 @@ def _run_query(
         sims = cand_matrix @ query_emb
         if norm_parent:
             rel_adj, parent_matched = _relational_path_adjustments(
-                paths, norm_target, norm_parent
+                paths, norm_target, norm_parent, sims
             )
             sims = sims + rel_adj
         elif is_dir_filter == 1:

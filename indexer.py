@@ -37,8 +37,21 @@ IGNORE_DIRS = frozenset(
         "target",
         "build",
         "dist",
+        ".aws-sam",
+        ".next",
+        ".nuxt",
+        ".tox",
+        ".pytest_cache",
+        "site-packages",
     }
 )
+
+IGNORE_DIR_SUFFIXES = (".dist-info", ".egg-info")
+
+
+def _should_ignore_dir(name: str) -> bool:
+    """Return True if a directory name should be skipped during indexing."""
+    return name in IGNORE_DIRS or name.endswith(IGNORE_DIR_SUFFIXES)
 
 BATCH_SIZE = 1000
 
@@ -114,7 +127,7 @@ def iter_entries(
                     except OSError:
                         continue
 
-                    if is_dir and name in IGNORE_DIRS:
+                    if is_dir and _should_ignore_dir(name):
                         continue
 
                     full_path = entry.path
@@ -167,7 +180,7 @@ def index_roots(
                                 except OSError:
                                     continue
 
-                                if is_dir and name in IGNORE_DIRS:
+                                if is_dir and _should_ignore_dir(name):
                                     continue
 
                                 full_path = entry.path
@@ -248,7 +261,7 @@ def index_roots_incremental(
                             except OSError:
                                 continue
 
-                            if is_dir and name in IGNORE_DIRS:
+                            if is_dir and _should_ignore_dir(name):
                                 continue
 
                             full_path = entry.path
