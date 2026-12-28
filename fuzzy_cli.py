@@ -387,6 +387,59 @@ def _prompt_mentions_dir(prompt: str) -> bool:
     return any(t in ("folder", "dir", "directory", "project") for t in tokens)
 
 
+def _infer_custom_sync_roots(db_path: str) -> list[str]:
+    """Infer root directories recorded in a custom DB's ``dir_mtimes`` table."""
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            rows = conn.execute("SELECT path FROM dir_mtimes;").fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    existing = [r[0] for r in rows if r[0] and os.path.isdir(r[0])]
+    if not existing:
+        return []
+    # Keep only shallowest paths not nested inside another recorded path.
+    existing.sort(key=lambda p: (p.count(os.sep), len(p)))
+    roots: list[str] = []
+    for path in existing:
+        if not any(path == r or path.startswith(r.rstrip(os.sep) + os.sep) for r in roots):
+            roots.append(path)
+    return roots
+
+
+def _auto_incremental_sync(db_path: str, weights_path: str, debug: bool) -> bool:
+    """Run a fast incremental index update once on a zero-match miss."""
+    from pathlib import Path
+    import indexer
+
+    db_p = Path(db_path)
+    if db_p.resolve() == Path(DB_PATH).resolve():
+        roots = indexer.resolve_roots([])
+    else:
+        roots = [Path(p) for p in _infer_custom_sync_roots(db_path)]
+    if not roots:
+        return False
+
+    try:
+        mod_dirs, upserted, dur = indexer.index_roots_incremental(
+            roots, db_path=db_p, weights_path=Path(weights_path)
+        )
+    except Exception as exc:
+        if debug:
+            print(f"[debug] auto-sync failed: {exc}", file=sys.stderr)
+        return False
+
+    if debug:
+        print(
+            f"[debug] auto-sync: modified_dirs={mod_dirs} upserted={upserted} "
+            f"elapsed={dur * 1000:.2f}ms",
+            file=sys.stderr,
+        )
+    return True
+
+
 def _load_candidates(
     db_path: str, is_dir: int | None, net: HybridNavNet
 ) -> tuple[list[str], list[str], np.ndarray]:
@@ -541,25 +594,72 @@ def _run_query(
             is_dir_filter = 0
         else:
             is_dir_filter = 1
-    paths, norms, cand_matrix = _load_candidates(db_path, is_dir=is_dir_filter, net=net)
+    matches: list[dict[str, object]] = []
+    paths: list[str] = []
+    norms: list[str] = []
+    sims = np.zeros(0, dtype=np.float32)
+    order = np.zeros(0, dtype=np.int64)
+    rank_ms = 0.0
+    total_ms = 0.0
 
-    t_inf_start = time.perf_counter()
-    parent_matched: list[bool] | None = None
-    if cand_matrix.shape[0] > 0:
-        sims = cand_matrix @ query_emb
-        if norm_parent:
-            rel_adj, parent_matched = _relational_path_adjustments(
-                paths, norm_target, norm_parent, sims
+    for attempt in range(2):
+        paths, norms, cand_matrix = _load_candidates(db_path, is_dir=is_dir_filter, net=net)
+
+        t_inf_start = time.perf_counter()
+        parent_matched: list[bool] | None = None
+        if cand_matrix.shape[0] > 0:
+            sims = cand_matrix @ query_emb
+            if norm_parent:
+                rel_adj, parent_matched = _relational_path_adjustments(
+                    paths, norm_target, norm_parent, sims
+                )
+                sims = sims + rel_adj
+            elif is_dir_filter == 1:
+                sims = sims + _dir_depth_adjustments(paths)
+            order = np.argsort(sims)[::-1]
+        else:
+            sims = np.zeros(0, dtype=np.float32)
+            order = np.zeros(0, dtype=np.int64)
+        rank_ms = (time.perf_counter() - t_inf_start) * 1000.0
+        total_ms = (time.perf_counter() - t0) * 1000.0
+
+        if intent == "NAVIGATE":
+            if (len(order) == 0 or float(sims[order[0]]) < NAV_THRESHOLD) and attempt == 0:
+                if _auto_incremental_sync(db_path, weights_path, debug):
+                    continue
+            break
+
+        # FIND_FILE or FIND_FOLDER
+        compact_target = norm_target.replace(" ", "")
+        matches = []
+        for idx_np in order:
+            idx = int(idx_np)
+            score = float(sims[idx])
+            is_substr = bool(norm_target) and (norm_target in norms[idx])
+            is_compact = (
+                not is_substr
+                and len(compact_target) >= 3
+                and compact_target in norms[idx].replace(" ", "")
             )
-            sims = sims + rel_adj
-        elif is_dir_filter == 1:
-            sims = sims + _dir_depth_adjustments(paths)
-        order = np.argsort(sims)[::-1]
-    else:
-        sims = np.zeros(0, dtype=np.float32)
-        order = np.zeros(0, dtype=np.int64)
-    rank_ms = (time.perf_counter() - t_inf_start) * 1000.0
-    total_ms = (time.perf_counter() - t0) * 1000.0
+            if parent_matched is not None:
+                qualifies = parent_matched[idx] and (score >= FIND_THRESHOLD or is_substr or is_compact)
+            else:
+                qualifies = score >= FIND_THRESHOLD or is_substr or is_compact
+            if qualifies:
+                full_path = paths[idx]
+                matches.append(
+                    {
+                        "path": full_path,
+                        "score": round(score, 4),
+                        "match_pct": _match_pct(score),
+                        "modified": _format_relative_mtime(full_path),
+                        "exact_substring": is_substr or is_compact,
+                    }
+                )
+        if not matches and attempt == 0:
+            if _auto_incremental_sync(db_path, weights_path, debug):
+                continue
+        break
 
     if debug:
         tok_str = ", ".join(f"{t}({s:.2f})" for t, s in token_scores)
@@ -624,36 +724,13 @@ def _run_query(
             print(f"CD:{best_path}")
         return 0
 
-    # FIND_FILE or FIND_FOLDER
-    compact_target = norm_target.replace(" ", "")
-    matches: list[dict[str, object]] = []
-    for idx_np in order:
-        idx = int(idx_np)
-        score = float(sims[idx])
-        is_substr = bool(norm_target) and (norm_target in norms[idx])
-        is_compact = (
-            not is_substr
-            and len(compact_target) >= 3
-            and compact_target in norms[idx].replace(" ", "")
-        )
-        if parent_matched is not None:
-            qualifies = parent_matched[idx] and (score >= FIND_THRESHOLD or is_substr or is_compact)
-        else:
-            qualifies = score >= FIND_THRESHOLD or is_substr or is_compact
-        if qualifies:
-            full_path = paths[idx]
-            matches.append(
-                {
-                    "path": full_path,
-                    "score": round(score, 4),
-                    "match_pct": _match_pct(score),
-                    "modified": _format_relative_mtime(full_path),
-                    "exact_substring": is_substr or is_compact,
-                }
-            )
-
     if not matches:
-        kind = "file" if intent == "FIND_FILE" else "folder"
+        if is_dir_filter == 0:
+            kind = "file"
+        elif is_dir_filter == 1:
+            kind = "folder"
+        else:
+            kind = "file or folder"
         if as_json:
             print(json.dumps({"intent": intent, "confidence": round(intent_conf, 4), "target": target_query, "status": "not_found", "matches": []}))
         else:

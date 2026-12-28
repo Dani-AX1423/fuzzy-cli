@@ -63,9 +63,9 @@ fuzzy-sync() {
     python3 "$FUZZY_CLI_DIR/indexer.py" --incremental "$@"
 }
 
-# Optional lightweight incremental sync on directory change (no daemons).
-# Enable by setting: export FUZZY_CLI_AUTO_SYNC=1
-if [[ "${FUZZY_CLI_AUTO_SYNC:-0}" == "1" ]]; then
+# Lightweight incremental sync on directory change (no daemons).
+# Enabled by default; disable with: export FUZZY_CLI_NO_AUTO_SYNC=1
+if [[ "${FUZZY_CLI_NO_AUTO_SYNC:-0}" != "1" ]]; then
     _fuzzy_cli_chpwd() {
         (python3 "$FUZZY_CLI_DIR/indexer.py" --incremental >/dev/null 2>&1 &)
     }
