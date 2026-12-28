@@ -13,7 +13,7 @@ from tokenizer import DEFAULT_DIM
 STORAGE_DIR = Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
 WEIGHTS_PATH = STORAGE_DIR / "weights.npz"
 
-INTENT_NAMES = ("NAVIGATE", "FIND_FILE", "FIND_FOLDER")
+INTENT_NAMES = ("NAVIGATE", "FIND_FILE", "FIND_FOLDER", "OPEN_TARGET", "PEEK_TARGET")
 
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
@@ -62,7 +62,7 @@ class HybridNavNet:
     """Dual-head MLP + Siamese projection encoder implemented purely in NumPy.
 
     Heads:
-    - Intent Classifier: (dim) -> 64 (ReLU) -> 3 (Softmax)
+    - Intent Classifier: (dim) -> 64 (ReLU) -> 5 (Softmax)
     - Token Scorer:      (2*dim) -> 32 (ReLU) -> 1 (Sigmoid)
     - Siamese Encoder:   (dim) -> 64 (Tanh) -> L2-normalize
     """
@@ -71,7 +71,7 @@ class HybridNavNet:
         self,
         dim: int = DEFAULT_DIM,
         intent_hidden: int = 64,
-        num_intents: int = 3,
+        num_intents: int = 5,
         token_hidden: int = 32,
         siam_dim: int = 64,
         seed: int = 42,
@@ -132,7 +132,7 @@ class HybridNavNet:
         return loss, {"W1": dW1, "b1": db1, "W2": dW2, "b2": db2}
 
     def predict_intent(self, x: np.ndarray) -> np.ndarray:
-        """Return class probabilities of shape ``(N, 3)`` or ``(3,)``."""
+        """Return class probabilities of shape ``(N, num_intents)`` or ``(num_intents,)``."""
         single = x.ndim == 1
         arr = x[None, :] if single else x
         probs, _ = self.forward_intent(arr)

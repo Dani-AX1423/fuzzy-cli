@@ -27,6 +27,22 @@ fuzzy() {
         return $?
     fi
 
+    if [[ $exit_code -eq 0 && "$out" == OPEN:* ]]; then
+        local payload="${out#OPEN:}"
+        local editor="${payload%%|*}"
+        local target="${payload#*|}"
+        [[ -n "$err_content" ]] && print -r -u2 -- "$err_content"
+        printf "Proceed? [y/N]: " >&2
+        local confirm=""
+        read -r confirm
+        if [[ "$confirm" == [yY] || "$confirm" == [yY][eE][sS] ]]; then
+            "$editor" "$target"
+            return $?
+        fi
+        print -r -u2 -- "Cancelled."
+        return 0
+    fi
+
     if [[ $exit_code -eq 2 && -n "$err_content" ]]; then
         print -r -u2 -- "$err_content"
         local -a candidates

@@ -146,6 +146,25 @@ def iter_entries(
             continue
 
 
+def _prune_missing_rows(conn: sqlite3.Connection) -> tuple[int, int]:
+    """Delete SQLite entries and dir_mtimes rows whose paths no longer exist on disk."""
+    stale_entries = [
+        (row_id,)
+        for (row_id, full_path) in conn.execute("SELECT id, full_path FROM entries;").fetchall()
+        if not full_path or not os.path.exists(full_path)
+    ]
+    stale_dirs = [
+        (dir_path,)
+        for (dir_path,) in conn.execute("SELECT path FROM dir_mtimes;").fetchall()
+        if not dir_path or not os.path.isdir(dir_path)
+    ]
+    if stale_entries:
+        conn.executemany("DELETE FROM entries WHERE id = ?;", stale_entries)
+    if stale_dirs:
+        conn.executemany("DELETE FROM dir_mtimes WHERE path = ?;", stale_dirs)
+    return len(stale_entries), len(stale_dirs)
+
+
 def index_roots(
     roots: list[Path],
     db_path: Path = DB_PATH,
@@ -208,6 +227,7 @@ def index_roots(
                     "INSERT OR REPLACE INTO dir_mtimes (path, mtime) VALUES (?, ?);",
                     mtime_batch,
                 )
+            _prune_missing_rows(conn)
     finally:
         conn.close()
 
@@ -281,15 +301,15 @@ def index_roots_incremental(
                 except OSError:
                     continue
 
-        if batch or mtime_updates:
-            with conn:
-                if batch:
-                    conn.executemany(UPSERT_SQL, batch)
-                if mtime_updates:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO dir_mtimes (path, mtime) VALUES (?, ?);",
-                        mtime_updates,
-                    )
+        with conn:
+            if batch:
+                conn.executemany(UPSERT_SQL, batch)
+            if mtime_updates:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO dir_mtimes (path, mtime) VALUES (?, ?);",
+                    mtime_updates,
+                )
+            _prune_missing_rows(conn)
     finally:
         conn.close()
 
@@ -362,7 +382,13 @@ def resolve_roots(raw_roots: list[str]) -> list[Path]:
     """Resolve CLI root paths or fall back to existing default directories."""
     if raw_roots:
         return [Path(p).expanduser().resolve() for p in raw_roots]
-    return [p for p in DEFAULT_ROOTS if p.exists()]
+    roots = [p for p in DEFAULT_ROOTS if p.exists()]
+    vault = os.path.expanduser("~/vault")
+    if os.path.isdir(vault):
+        vault_path = Path(vault)
+        if vault_path not in roots:
+            roots.append(vault_path)
+    return roots
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

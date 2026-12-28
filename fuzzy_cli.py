@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import time
@@ -78,11 +80,12 @@ ORDINAL_MAP: dict[str, int] = {
     "10th": 10,
 }
 
-RELATIONAL_RE = re.compile(
-    r"^\s*(?P<child>.+?)\s+(?:of|in|inside|under)\s+(?P<parent>.+?)\s*$",
+RELATIONAL_SPLIT_RE = re.compile(r"\s+(?:of|in|inside|under)\s+", re.IGNORECASE)
+SLASH_PATH_RE = re.compile(r"([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+)")
+EDITOR_CLAUSE_RE = re.compile(
+    r"\s+(?:in|with|using)\s+(?P<editor>vscode|vs\s+code|code|nano)(?:\s+mode)?\s*$",
     re.IGNORECASE,
 )
-SLASH_RE = re.compile(r"(?P<parent>[A-Za-z0-9._-]+)/(?P<child>[A-Za-z0-9._-]+)")
 OPTION_PREFIX_RE = re.compile(
     r"^(?:option|result|number|num|item|#)\s*", re.IGNORECASE
 )
@@ -107,6 +110,20 @@ STOPWORDS = frozenset(
         "move",
         "cd",
         "open",
+        "edit",
+        "launch",
+        "peek",
+        "inspect",
+        "read",
+        "cat",
+        "ls",
+        "list",
+        "preview",
+        "view",
+        "show",
+        "contents",
+        "what",
+        "at",
         "take",
         "jump",
         "switch",
@@ -135,7 +152,11 @@ STOPWORDS = frozenset(
         "named",
         "called",
         "with",
+        "using",
         "name",
+        "inside",
+        "under",
+        "editing",
         "yo",
         "hey",
         "pls",
@@ -149,6 +170,32 @@ STOPWORDS = frozenset(
 )
 
 
+def _extract_editor_preference(prompt: str) -> tuple[str | None, str]:
+    """Detect trailing editor clause ('in vscode', 'with nano', etc.) and strip it."""
+    m = EDITOR_CLAUSE_RE.search(prompt)
+    if not m:
+        return None, prompt
+    raw_ed = m.group("editor").lower().replace(" ", "")
+    editor = "code" if raw_ed in ("vscode", "code") else "nano"
+    cleaned = prompt[: m.start()].strip()
+    return editor, cleaned
+
+
+def _resolve_editor(explicit_editor: str | None, is_dir: bool) -> str:
+    """Select editor according to explicit preference, target type, and PATH."""
+    if explicit_editor == "nano":
+        return "nano"
+    if explicit_editor == "code":
+        if shutil.which("code"):
+            return "code"
+        return os.environ.get("EDITOR") or "nano"
+    if is_dir:
+        if shutil.which("code"):
+            return "code"
+        return os.environ.get("EDITOR") or "nano"
+    return "nano"
+
+
 def _strip_filler(phrase: str) -> str:
     """Strip leading and trailing filler words from a relational phrase part."""
     tokens = [t for t in phrase.strip().split() if t]
@@ -159,8 +206,15 @@ def _strip_filler(phrase: str) -> str:
     return " ".join(tokens)
 
 
-def _parse_relational_query(prompt: str) -> tuple[str, str] | None:
-    """Detect '<child> of/in/inside/under <parent>' or '<parent>/<child>' queries."""
+def _parse_relational_query(prompt: str) -> tuple[str, list[str]] | None:
+    """Parse multi-hop relational paths into ``(leaf, [nearest_parent, ..., outer])``.
+
+    Examples:
+    - ``"app.py in main folder inside the confman project"``
+      -> ``("app.py", ["main", "confman"])``
+    - ``"confman/main/app.py"``
+      -> ``("app.py", ["main", "confman"])``
+    """
     tokens = [t for t in prompt.strip().split() if t]
     while tokens and normalize_text(tokens[0]) in STOPWORDS:
         tokens.pop(0)
@@ -168,64 +222,88 @@ def _parse_relational_query(prompt: str) -> tuple[str, str] | None:
     if not cleaned:
         return None
 
-    m_rel = RELATIONAL_RE.match(cleaned)
-    if m_rel:
-        child = _strip_filler(m_rel.group("child"))
-        parent = _strip_filler(m_rel.group("parent"))
-        if child and parent:
-            return child, parent
+    parts = RELATIONAL_SPLIT_RE.split(cleaned)
+    if len(parts) >= 2:
+        cleaned_parts = [_strip_filler(p) for p in parts]
+        cleaned_parts = [p for p in cleaned_parts if p]
+        if len(cleaned_parts) >= 2:
+            return cleaned_parts[0], cleaned_parts[1:]
 
-    m_slash = SLASH_RE.search(cleaned)
+    m_slash = SLASH_PATH_RE.search(cleaned)
     if m_slash:
-        parent = _strip_filler(m_slash.group("parent"))
-        child = _strip_filler(m_slash.group("child"))
-        if child and parent:
-            return child, parent
+        seg_parts = [_strip_filler(p) for p in m_slash.group(1).split("/")]
+        seg_parts = [p for p in seg_parts if p]
+        if len(seg_parts) >= 2:
+            return seg_parts[-1], list(reversed(seg_parts[:-1]))
 
     return None
 
 
-def _path_matches_parent(norm_path: str, norm_parent: str) -> bool:
-    """Return True if normalized parent context appears in the normalized full path."""
-    if not norm_parent:
-        return False
-    if norm_parent in norm_path:
-        return True
-    compact_parent = norm_parent.replace(" ", "")
-    return len(compact_parent) >= 3 and compact_parent in norm_path.replace(" ", "")
+def _count_ordered_ancestors(norm_path: str, norm_ancestors: list[str]) -> int:
+    """Count how many ancestors match in order (outermost -> innermost) inside ``norm_path``."""
+    if not norm_ancestors:
+        return 0
+    compact_path = norm_path.replace(" ", "")
+    matched = 0
+    pos = 0
+    compact_pos = 0
+
+    for anc in reversed(norm_ancestors):
+        if not anc:
+            continue
+        idx = norm_path.find(anc, pos)
+        if idx != -1:
+            matched += 1
+            pos = idx + len(anc)
+            continue
+        compact_anc = anc.replace(" ", "")
+        if len(compact_anc) >= 3:
+            c_idx = compact_path.find(compact_anc, compact_pos)
+            if c_idx != -1:
+                matched += 1
+                compact_pos = c_idx + len(compact_anc)
+    return matched
 
 
 def _relational_path_adjustments(
     paths: list[str],
     norm_child: str,
-    norm_parent: str,
+    norm_ancestors: list[str],
     raw_sims: np.ndarray,
     min_leaf_sim: float = 0.45,
-) -> tuple[np.ndarray, list[bool]]:
-    """Boost paths containing parent context when raw leaf similarity >= min_leaf_sim."""
+) -> tuple[np.ndarray, list[bool], list[int]]:
+    """Boost paths matching ancestor chain in order when raw leaf similarity >= min_leaf_sim."""
     adj = np.zeros(len(paths), dtype=np.float32)
-    matched: list[bool] = []
+    all_matched: list[bool] = []
+    match_counts: list[int] = []
     compact_child = norm_child.replace(" ", "")
+    total_anc = len(norm_ancestors)
 
     for i, path in enumerate(paths):
         norm_path = normalize_text(path)
-        has_parent = _path_matches_parent(norm_path, norm_parent)
-        matched.append(has_parent)
-        if has_parent:
+        count = _count_ordered_ancestors(norm_path, norm_ancestors)
+        match_counts.append(count)
+        all_matched.append(count == total_anc)
+        if count > 0:
             if float(raw_sims[i]) >= min_leaf_sim:
-                delta = PARENT_MATCH_BOOST
+                ratio = count / total_anc
+                delta = PARENT_MATCH_BOOST * ratio
                 leaf = normalize_text(os.path.basename(path.rstrip(os.sep)))
                 if leaf == norm_child or (
                     len(compact_child) >= 3 and leaf.replace(" ", "") == compact_child
                 ):
                     delta += EXACT_CHILD_LEAF_BONUS
+                elif norm_child and (
+                    leaf.startswith(norm_child + " ") or leaf == norm_child
+                ):
+                    delta += EXACT_CHILD_LEAF_BONUS * 0.8
             else:
                 delta = 0.0
         else:
             delta = -PARENT_MISMATCH_PENALTY
         adj[i] = delta
 
-    return adj, matched
+    return adj, all_matched, match_counts
 
 
 def _resolve_followup_index(norm_target: str, raw_target: str) -> int | None:
@@ -256,8 +334,8 @@ def _save_last_results(paths: list[str]) -> None:
         pass
 
 
-def _load_last_result(index: int) -> tuple[str | None, int]:
-    """Load 1-based index from last_results.json; return (resolved_dir, total_count)."""
+def _load_last_result(index: int, prefer_dir: bool = True) -> tuple[str | None, int]:
+    """Load 1-based index from last_results.json; return (resolved_path, total_count)."""
     try:
         with open(LAST_RESULTS_PATH, "r", encoding="utf-8") as fh:
             data = json.load(fh)
@@ -270,8 +348,120 @@ def _load_last_result(index: int) -> tuple[str | None, int]:
     saved = str(data[index - 1]).strip()
     if not saved:
         return None, len(data)
-    resolved = os.path.dirname(saved) if os.path.isfile(saved) else saved
+    resolved = os.path.dirname(saved) if (prefer_dir and os.path.isfile(saved)) else saved
+    if not os.path.exists(resolved):
+        return None, len(data)
     return resolved, len(data)
+
+
+def _format_size(num_bytes: int) -> str:
+    """Format byte count into a compact human-readable string."""
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{int(num_bytes)} B"
+
+
+def _detect_git_branch(dir_path: str) -> str | None:
+    """Read current git branch name from .git/HEAD without spawning git."""
+    head_path = os.path.join(dir_path, ".git", "HEAD")
+    try:
+        with open(head_path, "r", encoding="utf-8") as fh:
+            content = fh.read().strip()
+    except OSError:
+        return None
+    if content.startswith("ref: refs/heads/"):
+        return content[len("ref: refs/heads/") :]
+    if len(content) >= 7:
+        return content[:7]
+    return None
+
+
+def _render_peek_file(full_path: str, use_color: bool, max_lines: int = 35) -> tuple[bool, list[str], dict[str, object]]:
+    """Build smart cat preview lines for a file, detecting binary files safely."""
+    disp = _display_path(full_path)
+    try:
+        st = os.stat(full_path)
+        size_str = _format_size(st.st_size)
+        with open(full_path, "rb") as bf:
+            sample = bf.read(1024)
+    except OSError as exc:
+        return False, [f"Cannot read {disp}: {exc}"], {"error": str(exc)}
+
+    if b"\x00" in sample:
+        mime_type = mimetypes.guess_type(full_path)[0] or "binary"
+        header = f"{disp} · {size_str} · {mime_type}"
+        lines = [f"\033[1m{header}\033[0m" if use_color else header, "  (binary file — preview skipped)"]
+        return True, lines, {"kind": "file", "binary": True, "mime": mime_type, "size": size_str}
+
+    try:
+        with open(full_path, "r", encoding="utf-8", errors="replace") as tf:
+            all_lines = tf.read().splitlines()
+    except OSError as exc:
+        return False, [f"Cannot read {disp}: {exc}"], {"error": str(exc)}
+
+    total_lines = len(all_lines)
+    header = f"{disp} · {total_lines} lines · {size_str}"
+    out: list[str] = [f"\033[1m{header}\033[0m" if use_color else header]
+    shown = all_lines[:max_lines]
+    for idx, line in enumerate(shown, start=1):
+        if use_color:
+            out.append(f"\033[2m{idx:3d} │\033[0m {line}")
+        else:
+            out.append(f"{idx:3d} │ {line}")
+    if total_lines > max_lines:
+        rem = total_lines - max_lines
+        out.append(f"\033[2m… ({rem} more lines)\033[0m" if use_color else f"… ({rem} more lines)")
+    return True, out, {"kind": "file", "binary": False, "lines": total_lines, "size": size_str}
+
+
+def _render_peek_dir(full_path: str, use_color: bool, max_items: int = 25) -> tuple[bool, list[str], dict[str, object]]:
+    """Build directory overview lines (folders first in bold cyan, files second)."""
+    disp = _display_path(full_path)
+    try:
+        with os.scandir(full_path) as it:
+            entries = list(it)
+    except OSError as exc:
+        return False, [f"Cannot list {disp}: {exc}"], {"error": str(exc)}
+
+    dirs: list[str] = []
+    files: list[str] = []
+    for entry in entries:
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                dirs.append(entry.name)
+            else:
+                files.append(entry.name)
+        except OSError:
+            files.append(entry.name)
+
+    dirs.sort(key=str.lower)
+    files.sort(key=str.lower)
+
+    branch = _detect_git_branch(full_path)
+    f_word = "folder" if len(dirs) == 1 else "folders"
+    fi_word = "file" if len(files) == 1 else "files"
+    header = f"{disp} · {len(dirs)} {f_word}, {len(files)} {fi_word}"
+    if branch:
+        header += f" · git:{branch}"
+
+    out: list[str] = [f"\033[1m{header}\033[0m" if use_color else header]
+    items: list[tuple[str, bool]] = [(d, True) for d in dirs] + [(f, False) for f in files]
+    shown = items[:max_items]
+    for name, is_d in shown:
+        if is_d:
+            label = f"\033[1;36m{name}/\033[0m" if use_color else f"{name}/"
+        else:
+            label = name
+        out.append(f"  {label}")
+    if len(items) > max_items:
+        rem = len(items) - max_items
+        out.append(f"\033[2m… and {rem} more items\033[0m" if use_color else f"… and {rem} more items")
+    return True, out, {"kind": "dir", "folders": len(dirs), "files": len(files), "branch": branch}
 
 
 def _display_path(full_path: str) -> str:
@@ -515,18 +705,23 @@ def _run_query(
     intent = INTENT_NAMES[intent_idx]
     intent_conf = float(intent_probs[intent_idx])
 
+    # Extract explicit editor preference (e.g. "in vscode", "with nano")
+    explicit_editor, prompt_no_editor = _extract_editor_preference(prompt)
+
     # 2. Token extraction + relational / follow-up detection
-    target_query, token_scores = _extract_target(prompt, prompt_vec, net)
+    target_query, token_scores = _extract_target(prompt_no_editor, prompt_vec, net)
     norm_target = normalize_text(target_query)
 
-    # Follow-up memory for NAVIGATE prompts (e.g. "take me to it", "take me to 2")
-    if intent == "NAVIGATE":
+    # Follow-up memory for NAVIGATE, OPEN_TARGET, PEEK_TARGET
+    if intent in ("NAVIGATE", "OPEN_TARGET", "PEEK_TARGET"):
         followup_idx = _resolve_followup_index(norm_target, target_query)
         if followup_idx is not None:
-            resolved, total_saved = _load_last_result(followup_idx)
+            resolved, total_saved = _load_last_result(
+                followup_idx, prefer_dir=(intent == "NAVIGATE")
+            )
             if not resolved:
                 if total_saved == 0:
-                    msg = "No recent search results found to navigate to."
+                    msg = "No recent search results found."
                 else:
                     msg = (
                         f"Result #{followup_idx} is out of range "
@@ -547,6 +742,58 @@ def _run_query(
                 else:
                     print(msg, file=sys.stderr)
                 return 1
+            if intent == "NAVIGATE":
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "intent": intent,
+                                "confidence": round(intent_conf, 4),
+                                "target": target_query,
+                                "status": "ok",
+                                "path": resolved,
+                                "from_memory": True,
+                                "memory_index": followup_idx,
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            }
+                        )
+                    )
+                else:
+                    print(f"CD:{resolved}")
+                return 0
+            if intent == "OPEN_TARGET":
+                is_dir_target = os.path.isdir(resolved)
+                editor = _resolve_editor(explicit_editor, is_dir=is_dir_target)
+                disp = _display_path(resolved)
+                cmd_str = f'{editor} "{resolved}"'
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "intent": intent,
+                                "confidence": round(intent_conf, 4),
+                                "target": target_query,
+                                "status": "ok",
+                                "path": resolved,
+                                "editor": editor,
+                                "command": cmd_str,
+                                "from_memory": True,
+                                "memory_index": followup_idx,
+                                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                            }
+                        )
+                    )
+                else:
+                    print(f"Target : {disp}", file=sys.stderr)
+                    print(f"Action : {cmd_str}", file=sys.stderr)
+                    print(f"OPEN:{editor}|{resolved}")
+                return 0
+            # PEEK_TARGET from memory
+            use_color = sys.stdout.isatty() and not as_json
+            if os.path.isdir(resolved):
+                ok, lines, meta = _render_peek_dir(resolved, use_color=use_color)
+            else:
+                ok, lines, meta = _render_peek_file(resolved, use_color=use_color)
             if as_json:
                 print(
                     json.dumps(
@@ -554,46 +801,58 @@ def _run_query(
                             "intent": intent,
                             "confidence": round(intent_conf, 4),
                             "target": target_query,
-                            "status": "ok",
+                            "status": "ok" if ok else "error",
                             "path": resolved,
                             "from_memory": True,
                             "memory_index": followup_idx,
+                            "meta": meta,
+                            "lines": lines,
                             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                         }
                     )
                 )
             else:
-                print(f"CD:{resolved}")
-            return 0
+                for line in lines:
+                    print(line)
+            return 0 if ok else 1
 
-    # Relational path context ("X of Y", "X in Y", "X inside Y", "X under Y", "Y/X")
-    relational = _parse_relational_query(prompt)
-    parent_context = ""
-    norm_parent = ""
+    # Multi-hop relational path context ("X in Y inside Z", "X of Y", "Z/Y/X")
+    relational = _parse_relational_query(prompt_no_editor)
+    ancestors: list[str] = []
+    norm_ancestors: list[str] = []
     if relational is not None:
-        child_query, parent_context = relational
+        child_query, ancestors = relational
         target_query = child_query
         norm_target = normalize_text(child_query)
-        norm_parent = normalize_text(parent_context)
+        norm_ancestors = [normalize_text(a) for a in ancestors if normalize_text(a)]
 
     # 3. Siamese query projection
-    query_emb = net.encode(char_ngram_vector(norm_target or prompt))
+    query_emb = net.encode(char_ngram_vector(norm_target or prompt_no_editor))
 
     # 4. Vectorized SQLite candidate scoring
     if intent == "NAVIGATE":
         is_dir_filter: int | None = 1
     elif intent == "FIND_FOLDER":
         # Symmetric guard: extension-bearing target without a dir cue searches files
-        if _has_file_extension(target_query) and not _prompt_mentions_dir(prompt):
+        if _has_file_extension(target_query) and not _prompt_mentions_dir(prompt_no_editor):
+            is_dir_filter = 0
+        else:
+            is_dir_filter = 1
+    elif intent == "FIND_FILE":
+        # If no file extension and no explicit "file" keyword, search directories
+        if _has_file_extension(target_query) or _prompt_mentions_file(prompt_no_editor):
             is_dir_filter = 0
         else:
             is_dir_filter = 1
     else:
-        # FIND_FILE: if no file extension and no explicit "file" keyword, search directories
-        if _has_file_extension(target_query) or _prompt_mentions_file(prompt):
+        # OPEN_TARGET / PEEK_TARGET: pick pool from cues, else search both files & dirs
+        if _has_file_extension(target_query) or _prompt_mentions_file(prompt_no_editor):
             is_dir_filter = 0
-        else:
+        elif _prompt_mentions_dir(prompt_no_editor) and not _has_file_extension(target_query):
             is_dir_filter = 1
+        else:
+            is_dir_filter = None
+
     matches: list[dict[str, object]] = []
     paths: list[str] = []
     norms: list[str] = []
@@ -601,6 +860,8 @@ def _run_query(
     order = np.zeros(0, dtype=np.int64)
     rank_ms = 0.0
     total_ms = 0.0
+    action_intent = intent in ("NAVIGATE", "OPEN_TARGET", "PEEK_TARGET")
+    action_threshold = NAV_THRESHOLD if intent == "NAVIGATE" else FIND_THRESHOLD
 
     for attempt in range(2):
         paths, norms, cand_matrix = _load_candidates(db_path, is_dir=is_dir_filter, net=net)
@@ -609,13 +870,21 @@ def _run_query(
         parent_matched: list[bool] | None = None
         if cand_matrix.shape[0] > 0:
             sims = cand_matrix @ query_emb
-            if norm_parent:
-                rel_adj, parent_matched = _relational_path_adjustments(
-                    paths, norm_target, norm_parent, sims
+            if norm_ancestors:
+                rel_adj, parent_matched, _ = _relational_path_adjustments(
+                    paths, norm_target, norm_ancestors, sims
                 )
                 sims = sims + rel_adj
             elif is_dir_filter == 1:
                 sims = sims + _dir_depth_adjustments(paths)
+            elif is_dir_filter is None:
+                # Apply modest shallow-depth bonus only to directories when browsing both
+                dir_flags = [os.path.isdir(p) for p in paths]
+                depth_adj = _dir_depth_adjustments(paths)
+                for i, is_d in enumerate(dir_flags):
+                    if not is_d:
+                        depth_adj[i] = 0.0
+                sims = sims + depth_adj
             order = np.argsort(sims)[::-1]
         else:
             sims = np.zeros(0, dtype=np.float32)
@@ -623,8 +892,18 @@ def _run_query(
         rank_ms = (time.perf_counter() - t_inf_start) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
-        if intent == "NAVIGATE":
-            if (len(order) == 0 or float(sims[order[0]]) < NAV_THRESHOLD) and attempt == 0:
+        # Pre-flight existence check: if top match is a ghost (deleted/moved), sync once and re-run.
+        top_missing = len(order) > 0 and not os.path.exists(paths[int(order[0])])
+        if top_missing and attempt == 0:
+            if _auto_incremental_sync(db_path, weights_path, debug):
+                continue
+
+        # Filter out any non-existent ghost candidates before returning results.
+        existing_order = [int(idx_np) for idx_np in order if os.path.exists(paths[int(idx_np)])]
+        order = np.array(existing_order, dtype=np.int64)
+
+        if action_intent:
+            if (len(order) == 0 or float(sims[order[0]]) < action_threshold) and attempt == 0:
                 if _auto_incremental_sync(db_path, weights_path, debug):
                     continue
             break
@@ -663,10 +942,11 @@ def _run_query(
 
     if debug:
         tok_str = ", ".join(f"{t}({s:.2f})" for t, s in token_scores)
-        rel_info = f" | parent={parent_context!r}" if parent_context else ""
+        rel_info = f" | ancestors={ancestors!r}" if ancestors else ""
+        ed_info = f" | editor={explicit_editor!r}" if explicit_editor else ""
         print(
             f"[debug] intent={intent} ({intent_conf:.3f}) | target={target_query!r}"
-            f"{rel_info} | norm={norm_target!r} | candidates={len(paths)} "
+            f"{rel_info}{ed_info} | norm={norm_target!r} | candidates={len(paths)} "
             f"| rank={rank_ms:.2f}ms | total={total_ms:.2f}ms",
             file=sys.stderr,
         )
@@ -677,8 +957,6 @@ def _run_query(
         if len(order) == 0 or float(sims[order[0]]) < NAV_THRESHOLD:
             msg = f"No directory matching {target_query!r} met threshold ({NAV_THRESHOLD:.2f})."
             if as_json:
-                import json
-
                 print(json.dumps({"intent": intent, "confidence": intent_conf, "target": target_query, "status": "not_found", "matches": []}))
             else:
                 print(msg, file=sys.stderr)
@@ -694,8 +972,6 @@ def _run_query(
                 for i in order[:3]
             ]
             if as_json:
-                import json
-
                 print(json.dumps({"intent": intent, "confidence": intent_conf, "target": target_query, "status": "ambiguous", "matches": top3}))
             else:
                 print(f"Ambiguous match for {target_query!r}. Did you mean:", file=sys.stderr)
@@ -705,8 +981,6 @@ def _run_query(
 
         best_path = paths[int(order[0])]
         if as_json:
-            import json
-
             print(
                 json.dumps(
                     {
@@ -723,6 +997,84 @@ def _run_query(
         else:
             print(f"CD:{best_path}")
         return 0
+
+    if intent in ("OPEN_TARGET", "PEEK_TARGET"):
+        if len(order) == 0 or float(sims[order[0]]) < action_threshold:
+            msg = f"No target matching {target_query!r} met threshold ({action_threshold:.2f})."
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "intent": intent,
+                            "confidence": round(intent_conf, 4),
+                            "target": target_query,
+                            "status": "not_found",
+                            "matches": [],
+                        }
+                    )
+                )
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+
+        best_path = paths[int(order[0])]
+        best_score = float(sims[order[0]])
+        _save_last_results([paths[int(i)] for i in order[:DEFAULT_MAX_RESULTS]])
+
+        if intent == "OPEN_TARGET":
+            is_dir_target = os.path.isdir(best_path)
+            editor = _resolve_editor(explicit_editor, is_dir=is_dir_target)
+            disp = _display_path(best_path)
+            cmd_str = f'{editor} "{best_path}"'
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "intent": intent,
+                            "confidence": round(intent_conf, 4),
+                            "target": target_query,
+                            "status": "ok",
+                            "path": best_path,
+                            "editor": editor,
+                            "command": cmd_str,
+                            "is_dir": is_dir_target,
+                            "score": round(best_score, 4),
+                            "elapsed_ms": round(total_ms, 2),
+                        }
+                    )
+                )
+            else:
+                print(f"Target : {disp}", file=sys.stderr)
+                print(f"Action : {cmd_str}", file=sys.stderr)
+                print(f"OPEN:{editor}|{best_path}")
+            return 0
+
+        # PEEK_TARGET
+        use_color = sys.stdout.isatty() and not as_json
+        if os.path.isdir(best_path):
+            ok, lines, meta = _render_peek_dir(best_path, use_color=use_color)
+        else:
+            ok, lines, meta = _render_peek_file(best_path, use_color=use_color)
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "intent": intent,
+                        "confidence": round(intent_conf, 4),
+                        "target": target_query,
+                        "status": "ok" if ok else "error",
+                        "path": best_path,
+                        "score": round(best_score, 4),
+                        "meta": meta,
+                        "lines": lines,
+                        "elapsed_ms": round(total_ms, 2),
+                    }
+                )
+            )
+        else:
+            for line in lines:
+                print(line)
+        return 0 if ok else 1
 
     if not matches:
         if is_dir_filter == 0:
