@@ -1,4 +1,4 @@
-# fuzzy-cli (v1.2.0)
+# fuzzy-cli (v2.0.0)
 
 A lightweight, bare-metal CLI filesystem navigator and search tool for **Linux & Windows** built **purely with Python's standard library and `numpy`**—no PyTorch, TensorFlow, scikit-learn, or background daemons.
 
