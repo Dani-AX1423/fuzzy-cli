@@ -21,7 +21,7 @@ import train
 from model import INTENT_NAMES, HybridNavNet
 from tokenizer import DEFAULT_DIM, char_ngram_vector, normalize_text
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 
 def _default_storage_dir() -> str:
@@ -705,6 +705,52 @@ def _load_candidates(
     return paths, norms, matrix
 
 
+HOME_ALIASES = frozenset({"~", "home", "home directory", "home folder", "home dir"})
+
+
+def _resolve_direct_root(target_query: str, norm_target: str, prompt_no_editor: str) -> str | None:
+    """Directly resolve '~', 'home', or top-level default roots (~/Projects, etc.)."""
+    home = os.path.expanduser("~").rstrip(os.sep)
+    raw_target = target_query.strip().rstrip(os.sep)
+    raw_tokens = [t.strip().rstrip(os.sep) for t in prompt_no_editor.split() if t.strip()]
+
+    # Exact home match (including shell-expanded /home/<user>)
+    if (
+        raw_target == "~"
+        or raw_target == home
+        or norm_target in HOME_ALIASES
+        or target_query.strip().lower() in HOME_ALIASES
+        or any(tok == "~" or tok == home for tok in raw_tokens)
+    ):
+        return home
+
+    # Strip stopwords/fillers from prompt to catch e.g. "go to home directory" or "go to projects"
+    cleaned_tokens = [
+        normalize_text(t)
+        for t in raw_tokens
+        if normalize_text(t) and normalize_text(t) not in STOPWORDS
+    ]
+    cleaned_norm = " ".join(cleaned_tokens).strip()
+    if cleaned_norm == "home":
+        return home
+
+    # Direct top-level indexed roots (~/Projects, ~/Documents, ~/Downloads, ~/Desktop, ~/vault)
+    for root in indexer.DEFAULT_ROOTS:
+        if not root.is_dir():
+            continue
+        root_str = str(root).rstrip(os.sep)
+        root_norm = normalize_text(root.name)
+        if (
+            raw_target == root_str
+            or norm_target == root_norm
+            or cleaned_norm == root_norm
+            or any(tok == root_str for tok in raw_tokens)
+        ):
+            return root_str
+
+    return None
+
+
 def _run_query(
     prompt: str,
     db_path: str,
@@ -842,8 +888,12 @@ def _run_query(
                     print(line)
             return 0 if ok else 1
 
+    home_dir = os.path.expanduser("~").rstrip("/\\")
+    raw_prompt_tokens = [t.strip().rstrip("/\\") for t in prompt_no_editor.split() if t.strip()]
+    raw_home_hit = any(tok == "~" or tok == home_dir for tok in raw_prompt_tokens)
+
     # Multi-hop relational path context ("X in Y inside Z", "X of Y", "Z/Y/X")
-    relational = _parse_relational_query(prompt_no_editor)
+    relational = None if raw_home_hit else _parse_relational_query(prompt_no_editor)
     ancestors: list[str] = []
     norm_ancestors: list[str] = []
     if relational is not None:
@@ -851,6 +901,123 @@ def _run_query(
         target_query = child_query
         norm_target = normalize_text(child_query)
         norm_ancestors = [normalize_text(a) for a in ancestors if normalize_text(a)]
+    elif intent in ("NAVIGATE", "FIND_FOLDER", "OPEN_TARGET", "PEEK_TARGET"):
+        direct_root = _resolve_direct_root(target_query, norm_target, prompt_no_editor)
+        if direct_root is not None:
+            total_ms = (time.perf_counter() - t0) * 1000.0
+            if debug:
+                print(
+                    f"[debug] direct-root intent={intent} ({intent_conf:.3f}) -> {direct_root!r} "
+                    f"| total={total_ms:.2f}ms",
+                    file=sys.stderr,
+                )
+            if intent == "NAVIGATE":
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "intent": intent,
+                                "confidence": round(intent_conf, 4),
+                                "target": target_query,
+                                "status": "ok",
+                                "path": direct_root,
+                                "score": 1.0,
+                                "direct_root": True,
+                                "elapsed_ms": round(total_ms, 2),
+                            }
+                        )
+                    )
+                else:
+                    print(f"CD:{direct_root}")
+                return 0
+            if intent == "FIND_FOLDER":
+                _save_last_results([direct_root])
+                match_obj = {
+                    "path": direct_root,
+                    "score": 1.0,
+                    "match_pct": 100,
+                    "modified": _format_relative_mtime(direct_root),
+                    "exact_substring": True,
+                }
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "intent": intent,
+                                "confidence": round(intent_conf, 4),
+                                "target": target_query,
+                                "status": "ok",
+                                "count": 1,
+                                "matches": [match_obj],
+                                "direct_root": True,
+                                "elapsed_ms": round(total_ms, 2),
+                            }
+                        )
+                    )
+                else:
+                    use_color = sys.stdout.isatty() and not as_json
+                    disp = _display_path(direct_root)
+                    styled = _highlight_path(disp, is_file=False, use_color=use_color)
+                    meta = (
+                        f"\033[2m(100%, {match_obj['modified']})\033[0m"
+                        if use_color
+                        else f"(100%, {match_obj['modified']})"
+                    )
+                    print(f"  1. {styled}  {meta}")
+                return 0
+            if intent == "OPEN_TARGET":
+                _save_last_results([direct_root])
+                editor = _resolve_editor(explicit_editor, is_dir=True)
+                disp = _display_path(direct_root)
+                cmd_str = f'{editor} "{direct_root}"'
+                if as_json:
+                    print(
+                        json.dumps(
+                            {
+                                "intent": intent,
+                                "confidence": round(intent_conf, 4),
+                                "target": target_query,
+                                "status": "ok",
+                                "path": direct_root,
+                                "editor": editor,
+                                "command": cmd_str,
+                                "is_dir": True,
+                                "score": 1.0,
+                                "direct_root": True,
+                                "elapsed_ms": round(total_ms, 2),
+                            }
+                        )
+                    )
+                else:
+                    print(f"Target : {disp}", file=sys.stderr)
+                    print(f"Action : {cmd_str}", file=sys.stderr)
+                    print(f"OPEN:{editor}|{direct_root}")
+                return 0
+            # PEEK_TARGET
+            _save_last_results([direct_root])
+            use_color = sys.stdout.isatty() and not as_json
+            ok, lines, meta = _render_peek_dir(direct_root, use_color=use_color)
+            if as_json:
+                print(
+                    json.dumps(
+                        {
+                            "intent": intent,
+                            "confidence": round(intent_conf, 4),
+                            "target": target_query,
+                            "status": "ok" if ok else "error",
+                            "path": direct_root,
+                            "score": 1.0,
+                            "direct_root": True,
+                            "meta": meta,
+                            "lines": lines,
+                            "elapsed_ms": round(total_ms, 2),
+                        }
+                    )
+                )
+            else:
+                for line in lines:
+                    print(line)
+            return 0 if ok else 1
 
     # 3. Siamese query projection
     query_emb = net.encode(char_ngram_vector(norm_target or prompt_no_editor))

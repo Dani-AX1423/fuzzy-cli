@@ -1,4 +1,4 @@
-# fuzzy-cli (v2.0.0)
+# fuzzy-cli (v2.0.1)
 
 A lightweight, bare-metal CLI filesystem navigator and search tool for **Linux & Windows** built **purely with Python's standard library and `numpy`**—no PyTorch, TensorFlow, scikit-learn, or background daemons.
 
@@ -14,7 +14,7 @@ On first run, `fuzzy-cli` automatically indexes your default directories (`~/Pro
 
 ### Option 1: `npm install -g` (Windows & Linux)
 
-Downloads the matching standalone binary (`fuzzy-engine` / `fuzzy-engine.exe`) from GitHub Releases automatically—no Python required.
+Downloads the matching standalone binary (`fuzzy-engine` / `fuzzy-engine.exe`) from GitHub Releases automatically—no Python required. Works out of the box even with default npm `allowScripts` restrictions (if `postinstall` is blocked, the binary is automatically downloaded on your first `fuzzy` command).
 
 ```bash
 npm install -g fuzzy-cli

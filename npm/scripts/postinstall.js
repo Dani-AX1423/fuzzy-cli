@@ -121,26 +121,31 @@ function extractArchive(archivePath, tmpExtractDir, binaryName) {
   return targetBin;
 }
 
-function printNextSteps() {
-  console.log("");
-  console.log("fuzzy-cli binary installed!");
-  console.log("To enable live `cd` and `[y/N]` OPEN: integration in your shell, run:");
-  console.log("  fuzzy --setup-shell");
-  console.log("");
+function printNextSteps(log) {
+  log("");
+  log("fuzzy-cli binary installed!");
+  log("To enable live `cd` and `[y/N]` OPEN: integration in your shell, run:");
+  log("  fuzzy --setup-shell");
+  log("");
 }
 
-async function main() {
+async function ensureBinary(options = {}) {
+  const quietStdout = Boolean(options.quietStdout);
+  const log = quietStdout ? console.error : console.log;
+  const warn = console.error;
+  const stdioMode = quietStdout ? ["ignore", "pipe", "inherit"] : "inherit";
+
   if (process.env.FUZZY_CLI_SKIP_DOWNLOAD === "1") {
-    console.log("Skipping fuzzy-cli binary download (FUZZY_CLI_SKIP_DOWNLOAD=1).");
-    return;
+    log("Skipping fuzzy-cli binary download (FUZZY_CLI_SKIP_DOWNLOAD=1).");
+    return false;
   }
 
   if (!IS_WIN && !IS_LINUX) {
-    console.warn(
+    warn(
       `[fuzzy-cli] Unsupported platform (${process.platform}). ` +
         `Only Linux and Windows standalone binaries are published.`
     );
-    return;
+    return false;
   }
 
   const assetName = IS_WIN
@@ -155,28 +160,39 @@ async function main() {
   const extractDir = path.join(tmpDir, "extract");
 
   try {
-    console.log(`[fuzzy-cli] Downloading ${assetName} from ${url}...`);
+    log(`[fuzzy-cli] Downloading ${assetName} from ${url}...`);
     await downloadFile(url, archivePath);
     const binPath = extractArchive(archivePath, extractDir, binaryName);
 
     const weightsPath = path.join(getStorageDir(), "weights.npz");
     if (!fs.existsSync(weightsPath)) {
-      console.log("[fuzzy-cli] Running initial setup (--setup)...");
-      const res = spawnSync(binPath, ["--setup"], { stdio: "inherit" });
+      log("[fuzzy-cli] Running initial setup (--setup)...");
+      const res = spawnSync(binPath, ["--setup"], { stdio: stdioMode });
+      if (quietStdout && res.stdout) {
+        process.stderr.write(res.stdout);
+      }
       if (res.status !== 0) {
-        console.warn("[fuzzy-cli] Initial --setup exited non-zero; it will retry on first run.");
+        warn("[fuzzy-cli] Initial --setup exited non-zero; it will retry on first run.");
       }
     }
 
-    printNextSteps();
+    if (!quietStdout) {
+      printNextSteps(log);
+    }
+    return true;
   } catch (err) {
-    console.warn(`[fuzzy-cli] Postinstall warning: ${err.message}`);
-    console.warn(
+    warn(`[fuzzy-cli] Download warning: ${err.message}`);
+    warn(
       `[fuzzy-cli] You can download ${assetName} manually from https://github.com/${REPO}/releases`
     );
+    return false;
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
 
-main();
+module.exports = { ensureBinary };
+
+if (require.main === module) {
+  ensureBinary();
+}

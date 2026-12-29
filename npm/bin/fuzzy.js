@@ -5,6 +5,8 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const { spawnSync, execFileSync } = require("child_process");
+const pkg = require("../package.json");
+const { ensureBinary } = require("../scripts/postinstall.js");
 
 const IS_WIN = process.platform === "win32";
 const BIN_NAME = IS_WIN ? "fuzzy-engine.exe" : "fuzzy-engine";
@@ -90,7 +92,12 @@ function setupShell(explicitShell) {
   return 1;
 }
 
-function main() {
+async function main() {
+  if (!fs.existsSync(ENGINE_PATH)) {
+    console.error(`Downloading fuzzy-cli v${pkg.version} standalone binary...`);
+    await ensureBinary({ quietStdout: true });
+  }
+
   const args = process.argv.slice(2);
   if (args[0] === "--setup-shell") {
     const code = setupShell(args[1]);
