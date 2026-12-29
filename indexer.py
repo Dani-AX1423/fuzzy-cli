@@ -15,7 +15,14 @@ import numpy as np
 
 from tokenizer import DEFAULT_DIM, char_ngram_vector, normalize_text
 
-STORAGE_DIR = Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+def _default_storage_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return Path(base) / "fuzzy-cli"
+    return Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+
+
+STORAGE_DIR = _default_storage_dir()
 DB_PATH = STORAGE_DIR / "index.db"
 WEIGHTS_PATH = STORAGE_DIR / "weights.npz"
 
@@ -23,6 +30,8 @@ DEFAULT_ROOTS = (
     Path.home() / "Projects",
     Path.home() / "Documents",
     Path.home() / "Downloads",
+    Path.home() / "Desktop",
+    Path.home() / "vault",
 )
 
 IGNORE_DIRS = frozenset(
@@ -43,6 +52,11 @@ IGNORE_DIRS = frozenset(
         ".tox",
         ".pytest_cache",
         "site-packages",
+        "AppData",
+        "$RECYCLE.BIN",
+        "System Volume Information",
+        "ProgramData",
+        "Windows",
     }
 )
 
@@ -382,12 +396,10 @@ def resolve_roots(raw_roots: list[str]) -> list[Path]:
     """Resolve CLI root paths or fall back to existing default directories."""
     if raw_roots:
         return [Path(p).expanduser().resolve() for p in raw_roots]
-    roots = [p for p in DEFAULT_ROOTS if p.exists()]
-    vault = os.path.expanduser("~/vault")
-    if os.path.isdir(vault):
-        vault_path = Path(vault)
-        if vault_path not in roots:
-            roots.append(vault_path)
+    roots: list[Path] = []
+    for candidate in DEFAULT_ROOTS:
+        if candidate.is_dir() and candidate not in roots:
+            roots.append(candidate)
     return roots
 
 

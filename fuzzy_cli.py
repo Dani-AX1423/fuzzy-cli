@@ -11,13 +11,27 @@ import shutil
 import sqlite3
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 
+import gen_data
+import indexer
+import train
 from model import INTENT_NAMES, HybridNavNet
 from tokenizer import DEFAULT_DIM, char_ngram_vector, normalize_text
 
-STORAGE_DIR = os.path.expanduser("~/.local/share/fuzzy-cli")
+VERSION = "1.2.0"
+
+
+def _default_storage_dir() -> str:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return os.path.join(base, "fuzzy-cli")
+    return os.path.expanduser("~/.local/share/fuzzy-cli")
+
+
+STORAGE_DIR = _default_storage_dir()
 DB_PATH = os.path.join(STORAGE_DIR, "index.db")
 WEIGHTS_PATH = os.path.join(STORAGE_DIR, "weights.npz")
 LAST_RESULTS_PATH = os.path.join(STORAGE_DIR, "last_results.json")
@@ -183,6 +197,17 @@ def _extract_editor_preference(prompt: str) -> tuple[str | None, str]:
 
 def _resolve_editor(explicit_editor: str | None, is_dir: bool) -> str:
     """Select editor according to explicit preference, target type, and PATH."""
+    if os.name == "nt":
+        if explicit_editor == "nano":
+            return "nano" if shutil.which("nano") else "notepad"
+        if explicit_editor == "code":
+            if shutil.which("code"):
+                return "code"
+            return "explorer" if is_dir else "notepad"
+        if shutil.which("code"):
+            return "code"
+        return "explorer" if is_dir else "notepad"
+
     if explicit_editor == "nano":
         return "nano"
     if explicit_editor == "code":
@@ -479,7 +504,7 @@ def _highlight_path(display_path: str, is_file: bool, use_color: bool) -> str:
     if not use_color:
         return display_path
     leaf_color = "\033[1;32m" if is_file else "\033[1;36m"
-    slash = display_path.rfind("/")
+    slash = max(display_path.rfind("/"), display_path.rfind("\\"))
     if slash == -1:
         return f"{leaf_color}{display_path}\033[0m"
     parent = display_path[: slash + 1]
@@ -525,7 +550,8 @@ def _dir_depth_adjustments(paths: list[str]) -> np.ndarray:
             if depth <= SHALLOW_MAX_DEPTH:
                 delta += SHALLOW_DEPTH_BONUS
 
-        padded = path if path.endswith("/") else path + "/"
+        norm_path = path.replace("\\", "/")
+        padded = norm_path if norm_path.endswith("/") else norm_path + "/"
         if any(seg in padded for seg in BURIED_PATH_SEGMENTS):
             delta -= BURIED_PATH_PENALTY
 
@@ -1126,68 +1152,489 @@ def _run_query(
     return 0
 
 
-def _parse_argv(argv: list[str]) -> tuple[list[str], bool, bool, bool, str, str]:
-    prompt_parts: list[str] = []
-    reindex = False
-    as_json = False
-    debug = False
-    db_path = DB_PATH
-    weights_path = WEIGHTS_PATH
+def _resolve_setup_roots() -> list[Path]:
+    """Resolve roots for --setup / auto-bootstrap (honoring FUZZY_CLI_ROOTS if set)."""
+    env_roots = os.environ.get("FUZZY_CLI_ROOTS", "").strip()
+    if env_roots:
+        raw = [p for p in env_roots.split(os.pathsep) if p.strip()]
+        return indexer.resolve_roots(raw)
+    return indexer.resolve_roots([])
+
+
+def _run_setup(db_path: str, weights_path: str, quiet_stdout: bool = False) -> int:
+    """Run full bootstrap: index -> generate data -> train weights -> recompute sim_vec."""
+    db_p = Path(db_path)
+    weights_p = Path(weights_path)
+    data_p = weights_p.parent / "train_data.npz"
+    out = sys.stderr if quiet_stdout else sys.stdout
+
+    db_p.parent.mkdir(parents=True, exist_ok=True)
+    weights_p.parent.mkdir(parents=True, exist_ok=True)
+
+    roots = _resolve_setup_roots()
+    if not roots:
+        print("No valid default directories found to index.", file=sys.stderr)
+        return 1
+
+    print(f"[1/4] Indexing {len(roots)} root director{'y' if len(roots) == 1 else 'ies'}...", file=out)
+    dur_idx = indexer.index_roots(roots, db_path=db_p, weights_path=weights_p)
+    num_dirs, num_files, size_bytes = indexer.get_stats(db_p)
+    print(
+        f"      Indexed {num_dirs} folders, {num_files} files "
+        f"({indexer.format_bytes(size_bytes)}) in {dur_idx * 1000:.0f} ms",
+        file=out,
+    )
+
+    print("[2/4] Generating synthetic training data...", file=out)
+    stats = gen_data.generate_dataset(db_path=db_p, out_path=data_p)
+    print(
+        f"      Saved {stats['prompts']} prompts ({stats['candidates']} candidates) -> {data_p}",
+        file=out,
+    )
+
+    print("[3/4] Training local HybridNavNet (pure NumPy)...", file=out)
+    if quiet_stdout:
+        import contextlib
+
+        with contextlib.redirect_stdout(sys.stderr):
+            train.train(data_path=data_p, weights_path=weights_p)
+    else:
+        train.train(data_path=data_p, weights_path=weights_p)
+
+    print("[4/4] Recomputing 64-dim Siamese vectors...", file=out)
+    count, dur_rec = indexer.recompute_siamese_vectors(db_path=db_p, weights_path=weights_p)
+    print(
+        f"      Updated {count} vectors in {dur_rec * 1000:.0f} ms -> {db_p}",
+        file=out,
+    )
+    return 0
+
+
+def _shell_hook_snippet(shell_name: str) -> str | None:
+    """Return a portable shell wrapper snippet for zsh, bash, powershell, or cmd."""
+    key = shell_name.strip().lower()
+    if key == "zsh":
+        return r'''# fuzzy-cli Zsh shell integration (generated by --print-shell-hook zsh)
+fuzzy() {
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: fuzzy <natural language request>"
+        return 1
+    fi
+
+    local err_file out exit_code err_content=""
+    err_file=$(mktemp -t fuzzy_cli_err.XXXXXX) || return 1
+    if command -v fuzzy-engine >/dev/null 2>&1; then
+        out=$(fuzzy-engine "$@" 2>"$err_file")
+    elif [[ -n "${FUZZY_CLI_DIR:-}" && -f "$FUZZY_CLI_DIR/fuzzy_cli.py" ]]; then
+        out=$(python3 "$FUZZY_CLI_DIR/fuzzy_cli.py" "$@" 2>"$err_file")
+    else
+        rm -f "$err_file"
+        echo "Error: fuzzy-engine not found in PATH." >&2
+        return 1
+    fi
+    exit_code=$?
+    [[ -f "$err_file" ]] && err_content=$(<"$err_file")
+    rm -f "$err_file"
+
+    if [[ $exit_code -eq 0 && "$out" == CD:* ]]; then
+        [[ -n "$err_content" ]] && print -r -u2 -- "$err_content"
+        builtin cd "${out#CD:}" && pwd
+        return $?
+    fi
+
+    if [[ $exit_code -eq 0 && "$out" == OPEN:* ]]; then
+        local payload="${out#OPEN:}"
+        local editor="${payload%%|*}"
+        local target="${payload#*|}"
+        [[ -n "$err_content" ]] && print -r -u2 -- "$err_content"
+        printf "Proceed? [y/N]: " >&2
+        local confirm=""
+        read -r confirm
+        if [[ "$confirm" == [yY] || "$confirm" == [yY][eE][sS] ]]; then
+            "$editor" "$target"
+            return $?
+        fi
+        print -r -u2 -- "Cancelled."
+        return 0
+    fi
+
+    if [[ $exit_code -eq 2 && -n "$err_content" ]]; then
+        print -r -u2 -- "$err_content"
+        local -a candidates
+        local line
+        for line in "${(@f)err_content}"; do
+            if [[ "$line" =~ '^[[:space:]]*[1-3]\.[[:space:]]+(.+)[[:space:]]+\([0-9.]+\)$' ]]; then
+                candidates+=("${match[1]}")
+            fi
+        done
+        if [[ ${#candidates} -gt 0 && -t 0 ]]; then
+            printf "Select [1-%d] (any other key to cancel): " "${#candidates}" >&2
+            local choice=""
+            read -k 1 choice
+            echo "" >&2
+            if [[ "$choice" == [1-3] && $choice -le ${#candidates} ]]; then
+                builtin cd "${candidates[$choice]}" && pwd
+                return $?
+            fi
+        fi
+        return 2
+    fi
+
+    [[ -n "$out" ]] && print -r -- "$out"
+    [[ -n "$err_content" ]] && print -r -u2 -- "$err_content"
+    return $exit_code
+}
+
+fuzzy-sync() {
+    if command -v fuzzy-engine >/dev/null 2>&1; then
+        fuzzy-engine --incremental "$@"
+    elif [[ -n "${FUZZY_CLI_DIR:-}" && -f "$FUZZY_CLI_DIR/fuzzy_cli.py" ]]; then
+        python3 "$FUZZY_CLI_DIR/indexer.py" --incremental "$@"
+    fi
+}'''
+
+    if key == "bash":
+        return r'''# fuzzy-cli Bash shell integration (generated by --print-shell-hook bash)
+fuzzy() {
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: fuzzy <natural language request>"
+        return 1
+    fi
+
+    local err_file out exit_code err_content=""
+    err_file=$(mktemp -t fuzzy_cli_err.XXXXXX) || return 1
+    if command -v fuzzy-engine >/dev/null 2>&1; then
+        out=$(fuzzy-engine "$@" 2>"$err_file")
+    elif [[ -n "${FUZZY_CLI_DIR:-}" && -f "$FUZZY_CLI_DIR/fuzzy_cli.py" ]]; then
+        out=$(python3 "$FUZZY_CLI_DIR/fuzzy_cli.py" "$@" 2>"$err_file")
+    else
+        rm -f "$err_file"
+        echo "Error: fuzzy-engine not found in PATH." >&2
+        return 1
+    fi
+    exit_code=$?
+    [[ -f "$err_file" ]] && err_content=$(<"$err_file")
+    rm -f "$err_file"
+
+    if [[ $exit_code -eq 0 && "$out" == CD:* ]]; then
+        [[ -n "$err_content" ]] && printf '%s\n' "$err_content" >&2
+        builtin cd "${out#CD:}" && pwd
+        return $?
+    fi
+
+    if [[ $exit_code -eq 0 && "$out" == OPEN:* ]]; then
+        local payload="${out#OPEN:}"
+        local editor="${payload%%|*}"
+        local target="${payload#*|}"
+        [[ -n "$err_content" ]] && printf '%s\n' "$err_content" >&2
+        printf "Proceed? [y/N]: " >&2
+        local confirm=""
+        read -r confirm
+        if [[ "$confirm" == [yY] || "$confirm" == [yY][eE][sS] ]]; then
+            "$editor" "$target"
+            return $?
+        fi
+        printf '%s\n' "Cancelled." >&2
+        return 0
+    fi
+
+    if [[ $exit_code -eq 2 && -n "$err_content" ]]; then
+        printf '%s\n' "$err_content" >&2
+        local -a candidates=()
+        local line
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*[1-3]\.[[:space:]]+(.+)[[:space:]]+\([0-9.]+\)$ ]]; then
+                candidates+=("${BASH_REMATCH[1]}")
+            fi
+        done <<< "$err_content"
+        if [[ ${#candidates[@]} -gt 0 && -t 0 ]]; then
+            printf "Select [1-%d] (any other key to cancel): " "${#candidates[@]}" >&2
+            local choice=""
+            read -r -n 1 choice
+            echo "" >&2
+            if [[ "$choice" =~ ^[1-3]$ ]] && (( choice <= ${#candidates[@]} )); then
+                builtin cd "${candidates[$((choice - 1))]}" && pwd
+                return $?
+            fi
+        fi
+        return 2
+    fi
+
+    [[ -n "$out" ]] && printf '%s\n' "$out"
+    [[ -n "$err_content" ]] && printf '%s\n' "$err_content" >&2
+    return $exit_code
+}
+
+fuzzy-sync() {
+    if command -v fuzzy-engine >/dev/null 2>&1; then
+        fuzzy-engine --incremental "$@"
+    elif [[ -n "${FUZZY_CLI_DIR:-}" && -f "$FUZZY_CLI_DIR/fuzzy_cli.py" ]]; then
+        python3 "$FUZZY_CLI_DIR/indexer.py" --incremental "$@"
+    fi
+}'''
+
+    if key in ("powershell", "ps1", "pwsh"):
+        return r'''# fuzzy-cli PowerShell integration (generated by --print-shell-hook powershell)
+function fuzzy {
+    if ($args.Count -eq 0) {
+        Write-Host "Usage: fuzzy <natural language request>"
+        return
+    }
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $engine = Get-Command fuzzy-engine.exe -ErrorAction SilentlyContinue
+        if ($engine) {
+            $out = (& $engine.Source @args 2> $errFile) -join "`n"
+            $exitCode = $LASTEXITCODE
+        } else {
+            Write-Error "fuzzy-engine.exe not found in PATH."
+            return
+        }
+        $errLines = @(Get-Content -Path $errFile -ErrorAction SilentlyContinue)
+    } finally {
+        Remove-Item -Path $errFile -ErrorAction SilentlyContinue
+    }
+
+    if ($exitCode -eq 0 -and $out -like "CD:*") {
+        $errLines | ForEach-Object { [Console]::Error.WriteLine($_) }
+        $target = $out.Substring(3).Trim()
+        Set-Location -LiteralPath $target
+        Get-Location | Select-Object -ExpandProperty Path
+        return
+    }
+
+    if ($exitCode -eq 0 -and $out -like "OPEN:*") {
+        $errLines | ForEach-Object { [Console]::Error.WriteLine($_) }
+        $payload = $out.Substring(5).Trim()
+        $sep = $payload.IndexOf("|")
+        if ($sep -gt 0) {
+            $editor = $payload.Substring(0, $sep)
+            $target = $payload.Substring($sep + 1)
+            $confirm = Read-Host "Proceed? [y/N]"
+            if ($confirm -match "^(?i)y(es)?$") {
+                & $editor $target
+            } else {
+                [Console]::Error.WriteLine("Cancelled.")
+            }
+        }
+        return
+    }
+
+    if ($exitCode -eq 2 -and $errLines.Count -gt 0) {
+        $errLines | ForEach-Object { [Console]::Error.WriteLine($_) }
+        $candidates = @()
+        foreach ($line in $errLines) {
+            if ($line -match '^\s*[1-3]\.\s+(.+?)\s+\([0-9.]+\)\s*$') {
+                $candidates += $Matches[1]
+            }
+        }
+        if ($candidates.Count -gt 0) {
+            $choice = Read-Host "Select [1-$($candidates.Count)] (Enter to cancel)"
+            if ($choice -match '^[1-3]$') {
+                $idx = [int]$choice - 1
+                if ($idx -ge 0 -and $idx -lt $candidates.Count) {
+                    Set-Location -LiteralPath $candidates[$idx]
+                    Get-Location | Select-Object -ExpandProperty Path
+                }
+            }
+        }
+        return
+    }
+
+    if ($out) { Write-Output $out }
+    $errLines | ForEach-Object { [Console]::Error.WriteLine($_) }
+}
+
+function fuzzy-sync {
+    $engine = Get-Command fuzzy-engine.exe -ErrorAction SilentlyContinue
+    if ($engine) {
+        & $engine.Source --incremental @args
+    }
+}'''
+
+    if key == "cmd":
+        return r'''@echo off
+REM fuzzy-cli Command Prompt wrapper (generated by --print-shell-hook cmd)
+setlocal EnableDelayedExpansion
+if "%~1"=="" (
+    echo Usage: fuzzy ^<natural language request^>
+    exit /b 1
+)
+set "TMP_OUT=%TEMP%\fuzzy_out_%RANDOM%.tmp"
+set "TMP_ERR=%TEMP%\fuzzy_err_%RANDOM%.tmp"
+where fuzzy-engine.exe >nul 2>&1
+if %ERRORLEVEL%==0 (
+    fuzzy-engine.exe %* >"%TMP_OUT%" 2>"%TMP_ERR%"
+) else (
+    echo Error: fuzzy-engine.exe not found in PATH. 1>&2
+    del "%TMP_OUT%" "%TMP_ERR%" >nul 2>&1
+    exit /b 1
+)
+set "RC=%ERRORLEVEL%"
+set "FIRST_LINE="
+set /p FIRST_LINE=<"%TMP_OUT%"
+if exist "%TMP_ERR%" type "%TMP_ERR%" 1>&2
+if "%RC%"=="0" if "!FIRST_LINE:~0,3!"=="CD:" (
+    set "TARGET=!FIRST_LINE:~3!"
+    del "%TMP_OUT%" "%TMP_ERR%" >nul 2>&1
+    endlocal & cd /d "%TARGET%" & cd
+    exit /b 0
+)
+if "%RC%"=="0" if "!FIRST_LINE:~0,5!"=="OPEN:" (
+    set "PAYLOAD=!FIRST_LINE:~5!"
+    for /f "tokens=1,* delims=|" %%A in ("!PAYLOAD!") do (
+        set "ED=%%A"
+        set "TARGET=%%B"
+    )
+    set /p CONFIRM="Proceed? [y/N]: "
+    if /i "!CONFIRM!"=="y" (
+        start "" "!ED!" "!TARGET!"
+    ) else if /i "!CONFIRM!"=="yes" (
+        start "" "!ED!" "!TARGET!"
+    ) else (
+        echo Cancelled. 1>&2
+    )
+    del "%TMP_OUT%" "%TMP_ERR%" >nul 2>&1
+    exit /b 0
+)
+if exist "%TMP_OUT%" type "%TMP_OUT%"
+del "%TMP_OUT%" "%TMP_ERR%" >nul 2>&1
+exit /b %RC%'''
+
+    return None
+
+
+def _parse_argv(argv: list[str]) -> dict[str, object]:
+    opts: dict[str, object] = {
+        "prompt_parts": [],
+        "setup": False,
+        "reindex": False,
+        "incremental": False,
+        "print_shell_hook": None,
+        "as_json": False,
+        "debug": False,
+        "db_path": DB_PATH,
+        "weights_path": WEIGHTS_PATH,
+    }
+    prompt_parts: list[str] = opts["prompt_parts"]  # type: ignore[assignment]
 
     i = 0
     n = len(argv)
     while i < n:
         arg = argv[i]
-        if arg == "--reindex":
-            reindex = True
+        if arg == "--setup":
+            opts["setup"] = True
+        elif arg == "--reindex":
+            opts["reindex"] = True
+        elif arg == "--incremental":
+            opts["incremental"] = True
+        elif arg == "--print-shell-hook" and i + 1 < n:
+            i += 1
+            opts["print_shell_hook"] = argv[i]
+        elif arg == "--version":
+            print(f"fuzzy-cli {VERSION}")
+            raise SystemExit(0)
         elif arg == "--json":
-            as_json = True
+            opts["as_json"] = True
         elif arg == "--debug":
-            debug = True
+            opts["debug"] = True
         elif arg == "--db" and i + 1 < n:
             i += 1
-            db_path = os.path.expanduser(argv[i])
+            opts["db_path"] = os.path.expanduser(argv[i])
         elif arg == "--weights" and i + 1 < n:
             i += 1
-            weights_path = os.path.expanduser(argv[i])
+            opts["weights_path"] = os.path.expanduser(argv[i])
         elif arg in ("-h", "--help"):
-            print("usage: fuzzy_cli.py [--reindex] [--json] [--debug] <prompt>")
+            print(
+                "usage: fuzzy_cli.py [--setup] [--reindex] [--incremental] "
+                "[--print-shell-hook zsh|bash|powershell|cmd] [--json] [--debug] <prompt>"
+            )
             raise SystemExit(0)
         else:
             prompt_parts.append(arg)
         i += 1
 
-    return prompt_parts, reindex, as_json, debug, db_path, weights_path
+    return opts
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.name == "nt" and sys.stdout.isatty():
+        os.system("")
+
     raw = sys.argv[1:] if argv is None else argv
-    prompt_parts, reindex, as_json, debug, db_path, weights_path = _parse_argv(raw)
+    opts = _parse_argv(raw)
+    db_path = str(opts["db_path"])
+    weights_path = str(opts["weights_path"])
+    as_json = bool(opts["as_json"])
+    debug = bool(opts["debug"])
 
-    if reindex:
-        from pathlib import Path
-        import indexer
+    hook_shell = opts["print_shell_hook"]
+    if hook_shell is not None:
+        snippet = _shell_hook_snippet(str(hook_shell))
+        if snippet is None:
+            print(
+                f"Unsupported shell {hook_shell!r}. Expected one of: zsh, bash, powershell, cmd.",
+                file=sys.stderr,
+            )
+            return 1
+        print(snippet)
+        return 0
 
-        roots = indexer.resolve_roots([])
+    if opts["setup"]:
+        return _run_setup(db_path=db_path, weights_path=weights_path, quiet_stdout=False)
+
+    if opts["reindex"]:
+        roots = _resolve_setup_roots()
         if not roots:
             print("No valid default directories found to index.", file=sys.stderr)
             return 1
         duration = indexer.index_roots(roots, db_path=Path(db_path), weights_path=Path(weights_path))
+        recomputed = 0
+        if Path(weights_path).exists():
+            recomputed, _ = indexer.recompute_siamese_vectors(
+                db_path=Path(db_path), weights_path=Path(weights_path)
+            )
         num_dirs, num_files, size_bytes = indexer.get_stats(Path(db_path))
         print(
             f"Reindexed {num_dirs} folders, {num_files} files "
-            f"({indexer.format_bytes(size_bytes)}) in {duration * 1000:.2f} ms"
+            f"({indexer.format_bytes(size_bytes)}, sim_vec={recomputed}) "
+            f"in {duration * 1000:.2f} ms"
         )
         return 0
 
-    prompt = " ".join(prompt_parts).strip()
+    if opts["incremental"]:
+        roots = _resolve_setup_roots()
+        if not roots:
+            print("No valid default directories found to index.", file=sys.stderr)
+            return 1
+        mod_dirs, upserted, duration = indexer.index_roots_incremental(
+            roots, db_path=Path(db_path), weights_path=Path(weights_path)
+        )
+        if debug:
+            print(
+                f"[debug] incremental: modified_dirs={mod_dirs} upserted={upserted} "
+                f"elapsed={duration * 1000:.2f}ms",
+                file=sys.stderr,
+            )
+        return 0
+
+    prompt = " ".join(opts["prompt_parts"]).strip()  # type: ignore[arg-type]
     if not prompt:
-        print("Provide a prompt string or pass --reindex.", file=sys.stderr)
+        print("Provide a prompt string or pass --setup / --reindex / --incremental.", file=sys.stderr)
         return 1
 
     if normalize_text(prompt) in GREETINGS:
         print("Hey! Try: fuzzy go to <project> | fuzzy where is <file_or_folder>")
         return 0
+
+    if not os.path.exists(db_path) or not os.path.exists(weights_path):
+        print(
+            "First run detected — indexing directories and training your local neural model (~30s)...",
+            file=sys.stderr,
+        )
+        rc = _run_setup(db_path=db_path, weights_path=weights_path, quiet_stdout=True)
+        if rc != 0:
+            return rc
 
     return _run_query(
         prompt=prompt,

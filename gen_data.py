@@ -12,7 +12,14 @@ import numpy as np
 
 from tokenizer import DEFAULT_DIM, char_ngram_vector, normalize_text
 
-STORAGE_DIR = Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+def _default_storage_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return Path(base) / "fuzzy-cli"
+    return Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+
+
+STORAGE_DIR = _default_storage_dir()
 DB_PATH = STORAGE_DIR / "index.db"
 DATA_PATH = STORAGE_DIR / "train_data.npz"
 

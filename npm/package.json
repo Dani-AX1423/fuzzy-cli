@@ -1,0 +1,35 @@
+{
+  "name": "fuzzy-cli",
+  "version": "1.2.0",
+  "description": "Lightweight local neural CLI filesystem navigator (pure NumPy standalone binary wrapper)",
+  "license": "MIT",
+  "bin": {
+    "fuzzy": "./bin/fuzzy.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/"
+  ],
+  "scripts": {
+    "postinstall": "node ./scripts/postinstall.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "os": [
+    "linux",
+    "win32"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Dani-AX1423/fuzzy-cli.git"
+  },
+  "keywords": [
+    "cli",
+    "fuzzy",
+    "search",
+    "navigation",
+    "cd",
+    "neural"
+  ]
+}

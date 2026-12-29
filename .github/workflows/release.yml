@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archive: dist/fuzzy-cli-linux-x64.tar.gz
+          - os: windows-latest
+            archive: dist/fuzzy-cli-windows-x64.zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip numpy pyinstaller
+
+      - name: Build single-file executable
+        run: pyinstaller --onefile --name fuzzy-engine fuzzy_cli.py
+
+      - name: Package Linux release archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p staging/fuzzy-cli-linux-x64
+          cp dist/fuzzy-engine shell_integration.zsh shell_integration.bash install.sh staging/fuzzy-cli-linux-x64/
+          chmod +x staging/fuzzy-cli-linux-x64/fuzzy-engine staging/fuzzy-cli-linux-x64/install.sh
+          tar -czf dist/fuzzy-cli-linux-x64.tar.gz -C staging/fuzzy-cli-linux-x64 .
+
+      - name: Package Windows release archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging/fuzzy-cli-windows-x64 | Out-Null
+          Copy-Item dist/fuzzy-engine.exe, fuzzy.bat, fuzzy.ps1, install.ps1 -Destination staging/fuzzy-cli-windows-x64/
+          Compress-Archive -Path staging/fuzzy-cli-windows-x64/* -DestinationPath dist/fuzzy-cli-windows-x64.zip -Force
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.os }}-release
+          path: ${{ matrix.archive }}
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.archive }}
+          fail_on_unmatched_files: true

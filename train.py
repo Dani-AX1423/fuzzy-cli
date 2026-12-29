@@ -11,7 +11,14 @@ import numpy as np
 
 from model import AdamOptimizer, HybridNavNet
 
-STORAGE_DIR = Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+def _default_storage_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local")
+        return Path(base) / "fuzzy-cli"
+    return Path(os.path.expanduser("~/.local/share/fuzzy-cli"))
+
+
+STORAGE_DIR = _default_storage_dir()
 DATA_PATH = STORAGE_DIR / "train_data.npz"
 WEIGHTS_PATH = STORAGE_DIR / "weights.npz"
 
