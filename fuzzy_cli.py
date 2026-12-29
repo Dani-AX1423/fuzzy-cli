@@ -21,7 +21,7 @@ import train
 from model import INTENT_NAMES, HybridNavNet
 from tokenizer import DEFAULT_DIM, char_ngram_vector, normalize_text
 
-VERSION = "1.2.0"
+VERSION = "2.0.0"
 
 
 def _default_storage_dir() -> str:
